@@ -369,28 +369,20 @@ export async function openCog(source) {
     else warnOnce("lerc-mask-v2", "[cog-tiler] geotiff.js 2.x: LERC validity mask not applied; upgrade to geotiff 3.x for correct nodata.");
   }
   const headerGt = gt.length === 6;
-  let tiff = null, img = null, planar = false;
-  if (stream.epsg !== 3857 || multiBand || bigEndian || geotiffCodec || !headerGt) {
-    tiff = await openTiff();
-    img = await tiff.getImage();
-    planar = multiBand && (await readTiffTag(img, "PlanarConfiguration")) === 2;
-    if (!headerGt) {
-      gt = geoTransformFromTags(
-        await readTiffTag(img, "ModelTransformation"),
-        await readTiffTag(img, "ModelTiepoint"),
-        await readTiffTag(img, "ModelPixelScale"),
-      );
-    }
+  const tiff = await openTiff();
+  const img = await tiff.getImage();
+  const palette = buildPalette(await readTiffTag(img, "ColorMap"));
+  const planar = multiBand && (await readTiffTag(img, "PlanarConfiguration")) === 2;
+  if (!headerGt) {
+    gt = geoTransformFromTags(
+      await readTiffTag(img, "ModelTransformation"),
+      await readTiffTag(img, "ModelTiepoint"),
+      await readTiffTag(img, "ModelPixelScale"),
+    );
   }
   const normalized = normalizeGeoTransform(gt, levels[0].height);
   gt = normalized.gt;
   const flipY = normalized.flipY;
-  // whitebox-wasm's tile decoder addresses stored rows, so a bottom-up file is
-  // read through geotiff.js, where the mirrored row window is applied.
-  if (flipY && !tiff) {
-    tiff = await openTiff();
-    img = await tiff.getImage();
-  }
   const base = {
     url: label,
     range,
@@ -411,7 +403,7 @@ export async function openCog(source) {
       ...base,
       mode: "3857",
       crsLabel: "EPSG:3857",
-      palette: null,
+      palette,
       toSource: { forward: (c) => c }, // identity: mercator meters == source meters
       boundsLonLat: headerGt && !flipY ? Array.from(stream.bounds_lonlat()) : lonLatBoundsOfGt(gt, levels[0], proj4("EPSG:3857", "EPSG:4326")),
     });
@@ -422,7 +414,6 @@ export async function openCog(source) {
   if (!srcDef) throw new Error("could not derive source CRS from GeoTIFF geokeys");
   const toSource = proj4("EPSG:3857", srcDef); // forward: mercator -> source
   const toLonLat = proj4(srcDef, "EPSG:4326"); // forward: source -> lon/lat
-  const palette = buildPalette(await readTiffTag(img, "ColorMap"));
 
   return new CogSource({
     ...base,
