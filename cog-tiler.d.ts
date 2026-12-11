@@ -26,6 +26,8 @@ export interface RenderOptions {
   reversed?: boolean;
   /** Output alpha multiplier in [0,1]. Default 1. */
   opacity?: number;
+  /** Optional AbortSignal to cancel in-flight tile fetches and renders. */
+  signal?: AbortSignal;
 }
 
 /** A rendered image: row-major RGBA, `width * height * 4` bytes. */
@@ -111,8 +113,9 @@ export declare class CogSource {
   ): Promise<{ coordinates: [number, number]; values: number[]; band_names: string[]; outside?: boolean }>;
   /** Per-band statistics from a decimated overview (≤ `maxSize` px wide). A
    *  raster without a small enough level (no overviews) is sampled from an even
-   *  spread of windows totalling about `maxSize`² pixels instead. */
-  statistics(opts?: { maxSize?: number }): Promise<Record<string, Record<string, unknown>>>;
+   *  spread of windows totalling about `maxSize`² pixels instead. Pass 1-based
+   *  `bidx` to compute statistics only for selected bands. */
+  statistics(opts?: { maxSize?: number; bidx?: number[] }): Promise<Record<string, Record<string, unknown>>>;
 
   /** Render a preview of the whole dataset (≈ `/cog/preview`). */
   preview(
@@ -218,7 +221,7 @@ export declare function rgbaToPng(
 export interface MapLibreLike {
   addProtocol(
     name: string,
-    handler: (params: { url: string }) => Promise<{ data: Uint8Array }>,
+    handler: (params: { url: string }, abortController?: AbortController) => Promise<{ data: Uint8Array }>,
   ): void;
 }
 

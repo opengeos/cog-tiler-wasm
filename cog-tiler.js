@@ -92,12 +92,25 @@ function tileBounds3857(z, x, y) {
   return [-OS + x * span, OS - (y + 1) * span, -OS + (x + 1) * span, OS - y * span];
 }
 
+function abortError() {
+  return typeof DOMException !== "undefined"
+    ? new DOMException("The operation was aborted.", "AbortError")
+    : Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
+}
+
+function isAbortError(err) {
+  return !!err && err.name === "AbortError";
+}
+
 // `b` may be null, meaning "to the end of the file" — used to pull in a
 // trailing TIFF directory without first having to learn the file's length.
-const rangeFetcher = (url) => (a, b) =>
-  fetch(url, { headers: { Range: `bytes=${a}-${b ?? ""}` } })
+const rangeFetcher = (url) => (a, b, signal) =>
+  fetch(url, {
+    headers: { Range: `bytes=${a}-${b ?? ""}` },
+    ...(signal ? { signal } : {}),
+  })
     .then((r) => r.arrayBuffer())
-    .then((b) => new Uint8Array(b));
+    .then((buf) => new Uint8Array(buf));
 
 /** Map a level descriptor's sample format + bit depth to a numpy-style dtype. */
 function dtypeOf(lv) {
@@ -464,6 +477,7 @@ export class CogSource {
     // Decoded source tiles keyed by "level/col/row"; caching the decode lets
     // panning/zooming reuse overlapping tiles instead of re-fetching/decoding.
     this.tileCache = new Map();
+    this._inFlight = new Map();
   }
 
   /** True when the band is paletted (categorical) and rendered via its table. */
@@ -498,22 +512,68 @@ export class CogSource {
 
   // --- internals ------------------------------------------------------------
 
-  _getTile(level, t) {
+  _getTile(level, t, signal) {
+    if (signal?.aborted) return Promise.reject(abortError());
     const key = level + "/" + t.col + "/" + t.row;
     let p = this.tileCache.get(key);
+    let entry = this._inFlight.get(key);
     if (!p) {
-      p = this.range(t.offset, t.offset + t.length - 1)
-        .then((bytes) => this.stream.decode_tile_f64(level, bytes))
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      entry = { controller, waiters: new Set() };
+      this._inFlight.set(key, entry);
+      p = this.range(t.offset, t.offset + t.length - 1, controller?.signal)
+        .then((bytes) => {
+          if (controller?.signal.aborted) throw abortError();
+          return this.stream.decode_tile_f64(level, bytes);
+        })
         .catch((err) => {
-          this.tileCache.delete(key); // don't cache failures; allow retry
+          this.tileCache.delete(key); // don't cache failures/aborts; allow retry
           throw err;
+        })
+        .finally(() => {
+          if (this._inFlight.get(key) === entry) this._inFlight.delete(key);
         });
       this.tileCache.set(key, p);
       if (this.tileCache.size > MAX_CACHED_TILES) {
         this.tileCache.delete(this.tileCache.keys().next().value); // evict oldest
       }
     }
-    return p;
+    if (!entry) return p;
+    const token = {};
+    entry.waiters.add(token);
+    if (!signal) {
+      return p.finally(() => {
+        entry.waiters.delete(token);
+      });
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        entry.waiters.delete(token);
+        if (entry.waiters.size === 0 && entry.controller) {
+          this.tileCache.delete(key);
+          this._inFlight.delete(key);
+          entry.controller.abort();
+        }
+        reject(abortError());
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      p.then(
+        (val) => {
+          signal.removeEventListener("abort", onAbort);
+          entry.waiters.delete(token);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          entry.waiters.delete(token);
+          reject(err);
+        },
+      );
+    });
   }
 
   /** geotiff.js image for an overview level (cached). Used for planar reads. */
@@ -540,7 +600,8 @@ export class CogSource {
   // via geotiff.js. Whitebox's streaming decoder cannot address planar tiles,
   // currently interprets multi-byte tile samples as little-endian, and has no
   // LERC or ZSTD codec.
-  async _assembleWindow(level, x, y, w, h, band = 0) {
+  async _assembleWindow(level, x, y, w, h, band = 0, signal) {
+    if (signal?.aborted) throw abortError();
     if (w * h > MAX_WINDOW_SAMPLES) {
       throw new Error(
         `window ${w}x${h} on level ${level} is too large to read (limit ${MAX_WINDOW_SAMPLES} samples)` +
@@ -551,15 +612,22 @@ export class CogSource {
     }
     if (this.levelReadsViaGeoTiff(level)) {
       const img = await this._tiffImage(level);
+      if (signal?.aborted) throw abortError();
       // A bottom-up file stores the north-up window's rows mirrored.
       const y0 = this.flipY ? this.levels[level].height - (y + h) : y;
-      const rasters = await img.readRasters({ window: [x, y0, x + w, y0 + h], samples: [band] });
+      const rasters = await img.readRasters({
+        window: [x, y0, x + w, y0 + h],
+        samples: [band],
+        ...(signal ? { signal } : {}),
+      });
+      if (signal?.aborted) throw abortError();
       const buf = rasters[0]; // typed array, length w*h, row-major
       return this.flipY ? flipRows(buf, w, h) : buf;
     }
     const lv = this.levels[level];
     const tiles = JSON.parse(this.stream.tiles_for_window(level, x, y, w, h));
-    const decoded = await Promise.all(tiles.map((t) => this._getTile(level, t)));
+    const decoded = await Promise.all(tiles.map((t) => this._getTile(level, t, signal)));
+    if (signal?.aborted) throw abortError();
     const buf = new Float64Array(w * h).fill(NaN);
     const tw = lv.tile_width, th = lv.tile_height, bands = lv.bands;
     tiles.forEach((t, i) => {
@@ -684,7 +752,10 @@ export class CogSource {
       this._warnUnrenderable(ww, hh);
       return null;
     }
-    const bufs = await Promise.all(used.map((b) => this._assembleWindow(level, c0, r0, ww, hh, b)));
+    const { signal } = opts;
+    if (signal?.aborted) throw abortError();
+    const bufs = await Promise.all(used.map((b) => this._assembleWindow(level, c0, r0, ww, hh, b, signal)));
+    if (signal?.aborted) throw abortError();
     const pal = this.palette;
 
     const out = new Uint8ClampedArray(outW * outH * 4);
@@ -746,16 +817,28 @@ export class CogSource {
 
   // --- TiTiler-style read API ----------------------------------------------
 
+  /** Approximate Web Mercator meters/pixel at `level` (works for both degree and projected CRSs). */
+  _mercPixelSize(level = 0) {
+    const lv = this.levels[level];
+    if (Array.isArray(this.boundsLonLat) && this.boundsLonLat.length === 4 && lv?.width > 0 && lv?.height > 0) {
+      const [minx, miny, maxx, maxy] = mercExtentFromLonLat(this.boundsLonLat);
+      const rx = Math.abs(maxx - minx) / lv.width;
+      const ry = Math.abs(maxy - miny) / lv.height;
+      const res = Math.min(rx, ry);
+      if (Number.isFinite(res) && res > 0) return res;
+    }
+    return Math.abs(this.gt[1]) * (this.levels[0].width / lv.width);
+  }
+
   /** XYZ zoom whose tile resolution matches the full-res pixel size. */
   _maxzoom() {
-    const res = Math.abs(this.gt[1]);
+    const res = this._mercPixelSize(0);
     return Math.max(0, Math.min(24, Math.round(Math.log2((2 * OS) / (TILE * res)))));
   }
 
   /** XYZ zoom whose tile resolution matches the coarsest overview. */
   _minzoom() {
-    const c = this.levels[this.levels.length - 1];
-    const res = Math.abs(this.gt[1]) * (this.levels[0].width / c.width);
+    const res = this._mercPixelSize(this.levels.length - 1);
     return Math.max(0, Math.min(24, Math.round(Math.log2((2 * OS) / (TILE * res)))));
   }
 
@@ -849,7 +932,7 @@ export class CogSource {
    *  the statistics come from an even spread of block-aligned windows
    *  totalling about `maxSize`² pixels rather than the whole level, which
    *  would decode the entire file or exceed the read-size limit. */
-  async statistics({ maxSize = 1024 } = {}) {
+  async statistics({ maxSize = 1024, bidx } = {}) {
     let level = this.levels.length - 1;
     for (let i = 0; i < this.levels.length; i++) {
       if (this.levels[i].width <= maxSize) { level = i; break; }
@@ -860,8 +943,11 @@ export class CogSource {
     const windows = lv.width * lv.height > 4 * budget
       ? sampleWindows(lv.width, lv.height, lv.tile_width, lv.tile_height, budget)
       : [[0, 0, lv.width, lv.height]];
+    const bands = Array.isArray(bidx) && bidx.length
+      ? [...new Set(bidx.map((b) => b - 1).filter((b) => b >= 0 && b < lv.bands))]
+      : Array.from({ length: lv.bands }, (_, i) => i);
     const out = {};
-    for (let b = 0; b < lv.bands; b++) {
+    for (const b of bands) {
       const parts = [];
       for (const [x, y, w, h] of windows) parts.push(await this._assembleWindow(level, x, y, w, h, b));
       let buf = parts[0];
@@ -930,15 +1016,17 @@ export function colormaps() {
 export function registerCogProtocol(maplibregl, name, resolve) {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); // literal protocol name
   const re = new RegExp(`${escaped}://(\\d+)/(\\d+)/(\\d+)`);
-  maplibregl.addProtocol(name, async (params) => {
+  maplibregl.addProtocol(name, async (params, abortController) => {
     const ctx = resolve();
     if (!ctx || !ctx.source) return { data: new Uint8Array() };
     const m = params.url.match(re);
     if (!m) return { data: new Uint8Array() };
     const [z, x, y] = m.slice(1).map(Number);
     try {
-      return { data: await ctx.source.renderTilePNG(z, x, y, ctx.render || {}) };
+      const render = ctx.render ? { ...ctx.render, signal: abortController?.signal } : { signal: abortController?.signal };
+      return { data: await ctx.source.renderTilePNG(z, x, y, render) };
     } catch (e) {
+      if (isAbortError(e)) return { data: new Uint8Array() };
       console.error(name, "tile", z, x, y, e);
       return { data: new Uint8Array() };
     }
